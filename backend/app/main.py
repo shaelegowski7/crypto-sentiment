@@ -4,7 +4,7 @@ from sqlalchemy import or_ as sa_or, func as sa_func
 from fastapi import Request
 from . import models, schemas
 from .database import engine, get_db
-from .scraper import fetch_headlines, fetch_rss_headlines, BACKGROUND_TICKERS, fetch_background_headlines, fetch_hn_headlines, HN_QUERIES
+from .scraper import fetch_headlines, fetch_rss_headlines, BACKGROUND_TICKERS, fetch_background_headlines, fetch_hn_headlines, HN_QUERIES, publisher_from_url, YAHOO_SOURCE_TYPE
 from .ai_sources import fetch_ai_headlines
 from .sentiment import analyse_sentiment
 from .sources import classify_source, filter_sources, news_headlines, social_headline_filter
@@ -1082,7 +1082,9 @@ def _ingest_headlines(db, headlines: list, label: str) -> int:
             body=h.get("body"),
             source_type=h.get("source_type"),
         ))
-        HEADLINES_INGESTED.labels(source=h["source"], ticker=h["ticker"]).inc()
+        # Labelled per feed where the fetcher names one: a Yahoo feed links to
+        # 100+ sites, and a series per site would grow without limit.
+        HEADLINES_INGESTED.labels(source=h.get("feed") or h["source"], ticker=h["ticker"]).inc()
         saved += 1
     return saved
 
@@ -2798,6 +2800,53 @@ def admin_dataset_export(
         headers={"Content-Disposition":
                  f'attachment; filename="sentimentfx-{table}-{stamp}.{ext}"'},
     )
+
+
+@app.post("/admin/headlines/relabel-yahoo")
+def admin_relabel_yahoo(apply: bool = False, db: Session = Depends(get_db),
+                        admin=Depends(require_admin)):
+    """Give rows from Yahoo's per-ticker feeds the publisher their link names.
+
+    Until 2026-12 fetch_background_headlines stored the feed title ("Yahoo!
+    Finance: NVDA News") as every item's source, though about half the items
+    link to the site that wrote them.  This rewrites those rows the way the
+    fetcher now writes new ones: source from publisher_from_url(url) and
+    source_type "yahoo_rss".  It matches only the feed-title form, so GNews
+    rows whose publisher really is "Yahoo Finance" and the HN backfill's
+    domains are left alone, and a second run finds nothing left to change.
+
+    DRY RUN BY DEFAULT: returns the count per new source; apply=true writes,
+    committing every 1,000 rows, so an interrupted run can simply be re-run.
+    """
+    rows = (db.query(models.Headline.id, models.Headline.url)
+            .filter(models.Headline.source.like("Yahoo! Finance:%"))
+            .all())
+    by_source = defaultdict(list)
+    for row_id, url in rows:
+        by_source[publisher_from_url(url)].append(row_id)
+    ranked = sorted(by_source.items(), key=lambda kv: -len(kv[1]))
+    result = {
+        "dry_run": not apply,
+        "rows": len(rows),
+        "publishers": len(by_source),
+        "top_sources": {source: len(ids) for source, ids in ranked[:40]},
+        "rows_in_other_sources": sum(len(ids) for _, ids in ranked[40:]),
+    }
+    if not apply:
+        result["hint"] = "re-run with apply=true to write"
+        return result
+
+    updated = 0
+    for source, ids in ranked:
+        for i in range(0, len(ids), 1000):
+            updated += (db.query(models.Headline)
+                        .filter(models.Headline.id.in_(ids[i:i + 1000]))
+                        .update({"source": source, "source_type": YAHOO_SOURCE_TYPE},
+                                synchronize_session=False))
+            db.commit()
+    print(f"[RELABEL-YAHOO] {updated} rows relabelled across {len(by_source)} sources")
+    result["updated"] = updated
+    return result
 
 
 # REMOVED: POST /admin/billing/backfill-metered

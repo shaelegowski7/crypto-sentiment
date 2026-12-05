@@ -177,10 +177,87 @@ BACKGROUND_TICKERS = [
     "GC=F", "SI=F", "CL=F", "NG=F",
 ]
 
+# Yahoo's per-ticker feeds pass along other sites' articles: about half the
+# links point off Yahoo, to the site that wrote the piece.  An item carries no
+# publisher field (only title, link, description, guid and pubDate), so the
+# link's domain is the only clue.  Links to Yahoo's own pages stay "Yahoo
+# Finance", although many of those are republished wire copy or /m/ partner
+# pieces too: telling them apart would mean fetching every article page.
+YAHOO_RSS_URL = "https://finance.yahoo.com/rss/headline?s={}"
+YAHOO_SOURCE_TYPE = "yahoo_rss"   # Headline.source_type: how the row arrived
+
+# Display names for the sites Yahoo links to most (94% of its off-Yahoo links
+# by Dec 2026).  A link to any other site stores its bare domain, the
+# form the HN backfill already uses, so a youtube.com or x.com link is still
+# caught by sources.social_headline_filter.  Matched on the domain itself or
+# any subdomain of it, most specific first.
+PUBLISHER_NAMES = {
+    "yahoo.com": "Yahoo Finance",
+    "fool.com": "The Motley Fool",
+    "247wallst.com": "24/7 Wall St.",
+    "stocktwits.com": "Stocktwits",
+    "trefis.com": "Trefis",
+    "thestreet.com": "TheStreet",
+    "barchart.com": "Barchart",
+    "tikr.com": "TIKR",
+    "moby.co": "Moby",
+    "proactiveinvestors.com": "Proactive Investors",
+    "investorshub.advfn.com": "InvestorsHub",
+    "marketbeat.com": "MarketBeat",
+    "beincrypto.com": "BeInCrypto",
+    "qz.com": "Quartz",
+    "benzinga.com": "Benzinga",
+    "investopedia.com": "Investopedia",
+    "euronews.com": "Euronews",
+    "axios.com": "Axios",
+    "kiplinger.com": "Kiplinger",
+    "decrypt.co": "Decrypt",
+    "coindesk.com": "CoinDesk",
+    "usatoday.com": "USA Today",
+    "financialpost.com": "Financial Post",
+    "marketwatch.com": "MarketWatch",
+    "thedailyupside.com": "The Daily Upside",
+    "cnn.com": "CNN",
+    "wwd.com": "WWD",
+    "ibtimes.com": "International Business Times",
+    "telegraph.co.uk": "The Telegraph",
+    "wsj.com": "The Wall Street Journal",
+    "cbsnews.com": "CBS News",
+    "entrepreneur.com": "Entrepreneur",
+    "foxbusiness.com": "Fox Business",
+    "independent.co.uk": "The Independent",
+    "forbes.com": "Forbes",
+    "businessinsider.com": "Business Insider",
+}
+
+
+def publisher_from_url(url: str) -> str:
+    """Who published a Yahoo feed item, from its link.
+
+    A name from PUBLISHER_NAMES, else the host without "www.".  A link with no
+    usable host can only be one of Yahoo's own pages (feedparser resolves
+    relative links against the feed URL), so it counts as Yahoo Finance.
+    """
+    from urllib.parse import urlparse
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return PUBLISHER_NAMES["yahoo.com"]
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        name = PUBLISHER_NAMES.get(".".join(parts[i:]))
+        if name:
+            return name
+    return host
+
 
 def fetch_background_headlines(ticker: str) -> list:
     from urllib.parse import quote
-    url = f"https://finance.yahoo.com/rss/headline?s={quote(ticker, safe='')}"
+    url = YAHOO_RSS_URL.format(quote(ticker, safe=''))
     headlines = []
     try:
         feed = feedparser.parse(url, request_headers={"User-Agent": "SentimentFX/1.0"})
@@ -192,7 +269,10 @@ def fetch_background_headlines(ticker: str) -> list:
                 headlines.append({
                     "ticker": ticker.upper(),
                     "title": entry.title,
-                    "source": feed.feed.get("title", "Yahoo Finance"),
+                    "source": publisher_from_url(entry.link),
+                    "source_type": YAHOO_SOURCE_TYPE,
+                    # Not stored: labels the ingest metric per feed, not per site.
+                    "feed": feed.feed.get("title", "Yahoo Finance"),
                     "url": entry.link,
                     "published_at": pub_date,
                 })
