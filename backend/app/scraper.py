@@ -41,6 +41,59 @@ def _safe_published_at(published_struct) -> datetime:
         return now
     return candidate
 
+
+# Every RSS feed is downloaded here, never by feedparser.parse(url).
+#
+# feedparser fetches URLs through urllib with no timeout, so one feed that
+# accepts the connection and never answers blocks that call forever.  The
+# 15-minute scrape_rss_only job runs with max_instances=1, so a single hung
+# fetch also skips every later run.  That is the likely cause of the
+# 2026-10-26 to 2026-11-14 outage: no headlines for 19 days while every
+# other scheduled job kept running, ended only by a redeploy.
+#
+# RSS_TIMEOUT bounds connecting and each socket read.  RSS_DEADLINE bounds
+# the whole download, so a server that trickles bytes can't stretch it past
+# the deadline plus one read timeout.  RSS_MAX_BYTES stops a runaway body.
+RSS_TIMEOUT = (5, 15)          # (connect, read) seconds
+RSS_DEADLINE = 30              # seconds for the whole download
+RSS_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _fetch_feed(url: str, user_agent: str = "SentimentFX/1.0"):
+    """Download a feed with hard time limits, then parse it with feedparser.
+
+    Raises on timeouts, HTTP errors and oversized bodies; callers already
+    catch per feed, log, and move on to the next one.
+    """
+    deadline = time.monotonic() + RSS_DEADLINE
+    with requests.get(url, headers={"User-Agent": user_agent},
+                      timeout=RSS_TIMEOUT, stream=True) as resp:
+        resp.raise_for_status()
+        # read1 returns after a single socket read, so the deadline is checked
+        # however slowly bytes arrive.  iter_content(64 KB) would block until
+        # a whole chunk filled, which a trickling server never does.
+        read1 = getattr(resp.raw, "read1", None)   # urllib3 >= 2
+        if read1 is not None:
+            pieces = iter(lambda: read1(65536, decode_content=True), b"")
+        else:
+            pieces = resp.iter_content(chunk_size=1024)
+        chunks, size = [], 0
+        for chunk in pieces:
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > RSS_MAX_BYTES:
+                raise ValueError(f"feed larger than {RSS_MAX_BYTES} bytes")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"feed download exceeded {RSS_DEADLINE}s")
+        # Hand over the HTTP headers feedparser would have seen itself: the
+        # charset in Content-Type drives decoding, Content-Location resolves
+        # relative links.
+        return feedparser.parse(b"".join(chunks), response_headers={
+            "content-type": resp.headers.get("Content-Type", ""),
+            "content-location": resp.url,
+        })
+
+
 TICKERS = {
     "BTC":    "bitcoin BTC",
     "ETH":    "ethereum ETH",
@@ -183,7 +236,7 @@ def fetch_background_headlines(ticker: str) -> list:
     url = f"https://finance.yahoo.com/rss/headline?s={quote(ticker, safe='')}"
     headlines = []
     try:
-        feed = feedparser.parse(url, request_headers={"User-Agent": "SentimentFX/1.0"})
+        feed = _fetch_feed(url, "SentimentFX/1.0")
         print(f"[BACKGROUND] {ticker}: {len(feed.entries)} entries")
         for entry in feed.entries[:25]:
             try:
@@ -302,7 +355,7 @@ def fetch_rss_headlines(ticker: str) -> list:
         try:
             browser_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             ua = browser_ua if "fxstreet.com" in url else "SentimentFX/1.0"
-            feed = feedparser.parse(url, request_headers={"User-Agent": ua})
+            feed = _fetch_feed(url, ua)
             print(f"[RSS] {ticker}: {url} entries={len(feed.entries)} general={url in GENERAL_FEEDS}")
             headlines.extend(_feed_headlines(feed, url, ticker, feed.entries[:10]))
         except Exception as e:
